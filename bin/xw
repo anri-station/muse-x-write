@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""x-write router: role-division routing across free X write routes.
+
+Design (decided 2026-12-25):
+- Free routes only. Official API is out of scope.
+- NOT fallback: each operation has an assigned route (role division).
+  A failed write is NEVER retried on another route (double-post risk).
+  On failure: stop, report, human decides.
+- dry-run is the default: without --yes this prints the plan and exits.
+- --expect <screen_name> is required for every write (identity guard).
+- 429 / auth error / warning: stop immediately, no workaround loops.
+
+Routes:
+- twikit   : host-side twikit/twifork scripts (engage/post/dm). Only route
+             with DM. Has native dry-run, --expect, post-action verify.
+- twitter-cli: jackwener/twitter-cli (Apache-2.0, actively maintained).
+             post/like/follow/repost/bookmark/delete. No DM.
+             Audited 2026-12-25: no dry-run/confirm of its own (except
+             delete), auto-retries on 429 by default -> xw wraps it with
+             dry-run/--expect gates and requires maxRetries: 0 config.
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+# Role division table: operation -> default route.
+# Rationale: DM exists only on twikit. Post/like/follow/repost/bookmark
+# default to twikit (native dry-run + verify, battle-tested in production);
+# twitter-cli is the maintained second route, selectable via --via, and
+# becomes default only after a live read-only check + approved write test.
+ROLE_TABLE = {
+    "post": "twikit",
+    "like": "twikit",
+    "unlike": "twikit",
+    "follow": "twikit",
+    "unfollow": "twikit",
+    "repost": "twikit",
+    "bookmark": "twikit",
+    "delete": "twikit",
+    "dm": "twikit",
+}
+ROUTE_CAPS = {
+    "twikit": set(ROLE_TABLE),
+    "twitter-cli": {"post", "like", "unlike", "follow", "unfollow",
+                    "repost", "bookmark", "delete"},
+}
+ENGAGE_OPS = {"like", "unlike", "follow", "unfollow", "repost", "bookmark"}
+
+
+def build_remote_command(op, route, args):
+    """Return the host-side command string for one write operation."""
+    if route == "twikit":
+        base = ["--account", args.account, "--expect", args.expect]
+        if op == "post":
+            cmd = ["cd /root/x_post && ./venv/bin/python post.py"] + base
+            if args.text:
+                cmd += ["--text", shlex.quote(args.text)]
+        elif op in ENGAGE_OPS:
+            cmd = ["cd /root/x_skills && ./venv/bin/python engage.py", op] + base
+            if args.user:
+                cmd += ["--user", shlex.quote(args.user)]
+            if args.tweet:
+                cmd += ["--tweet", shlex.quote(args.tweet)]
+        elif op == "dm":
+            cmd = ["cd /root/x_skills && ./venv/bin/python dm_send.py"] + base
+            if args.user:
+                cmd += ["--user", shlex.quote(args.user)]
+            if args.text:
+                cmd += ["--text", shlex.quote(args.text)]
+        elif op == "delete":
+            cmd = ["cd /root/x_skills && ./venv/bin/python engage.py delete"] + base
+            if args.tweet:
+                cmd += ["--tweet", shlex.quote(args.tweet)]
+        else:
+            raise ValueError(op)
+        if args.yes:
+            cmd.append("--yes")
+        return " ".join(cmd)
+    if route == "twitter-cli":
+        # No native dry-run/identity guard: host wrapper provides both
+        # (whoami == --expect check, maxRetries:0 check, cookie via env).
+        # Live-verified 2026-12-25 (whoami/post/like/unlike/delete).
+        cmd = ["python3 /root/x_write_staging/xw_twitter_cli.py", op,
+               "--account", shlex.quote(args.account or ""),
+               "--expect", shlex.quote(args.expect)]
+        if args.user: cmd += ["--user", shlex.quote(args.user)]
+        if args.tweet: cmd += ["--tweet", shlex.quote(args.tweet)]
+        if args.text: cmd += ["--text", shlex.quote(args.text)]
+        return " ".join(cmd)
+    raise ValueError(route)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="xw", description=__doc__)
+    p.add_argument("op", choices=sorted(ROLE_TABLE) + ["status", "plan"])
+    p.add_argument("--account", help="account label on the host")
+    p.add_argument("--expect", help="expected screen_name (identity guard, required for writes)")
+    p.add_argument("--user", help="target handle")
+    p.add_argument("--tweet", help="target tweet id/URL")
+    p.add_argument("--text", help="post/DM text")
+    p.add_argument("--via", choices=sorted(ROUTE_CAPS),
+                   help="route override (default: role table). No auto-fallback.")
+    p.add_argument("--yes", action="store_true",
+                   help="execute. Without this, dry-run plan only.")
+    args = p.parse_args()
+
+    if args.op in ("status", "plan"):
+        print(json.dumps({
+            "routes": {r: sorted(c) for r, c in ROUTE_CAPS.items()},
+            "role_table_default": ROLE_TABLE,
+            "policy": "role division, no fallback retry, dry-run default, "
+                      "--yes + --expect required, stop on 429",
+            "host": os.environ.get("X_WRITE_HOST", "unset (set X_WRITE_HOST)"),
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    route = args.via or ROLE_TABLE[args.op]
+    if args.op not in ROUTE_CAPS[route]:
+        print(json.dumps({"ok": False, "error":
+              f"route {route} cannot do {args.op} (role division; "
+              f"use --via twikit for dm)"}, ensure_ascii=False))
+        return 2
+    if not args.expect:
+        print(json.dumps({"ok": False, "error":
+              "--expect <screen_name> is required for every write"},
+              ensure_ascii=False))
+        return 2
+    if not args.account:
+        print(json.dumps({"ok": False, "error":
+              "--account <label> is required"},
+              ensure_ascii=False))
+        return 2
+
+    remote = build_remote_command(args.op, route, args)
+    plan = {"ok": True, "dry_run": not args.yes, "op": args.op,
+            "route": route, "expect": args.expect,
+            "remote_command": remote,
+            "fallback": "none (failed writes are never retried on another route)"}
+    if not args.yes:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0
+
+    host = os.environ.get("X_WRITE_HOST")
+    if not host:
+        print(json.dumps({"ok": False, "error": "set X_WRITE_HOST"},
+                         ensure_ascii=False))
+        return 2
+    ssh_opts = shlex.split(os.environ.get("X_WRITE_SSH_OPTS", ""))
+    # Single attempt only. No retry, no route switch on failure.
+    proc = subprocess.run(["ssh"] + ssh_opts + [host, remote],
+                          capture_output=True, text=True)
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
