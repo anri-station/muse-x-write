@@ -25,13 +25,13 @@ xwは**操作ごとの役割分担**で統合する。書き込みは失敗時�
 dry-run・--expect・実行後検証を経路自体が持つ。twitter-cliは保守が
 活発な第二経路として `--via twitter-cli` で選択可能。
 2026-12-25に実機確認済み（whoami照合、投稿→いいね→解除→削除の
-実地テスト完了、identity不一致時の停止も実証）。実行はホスト側
+実地テスト完了、identity不一致時の停止も実証）。実行はローカル
 ラッパー（xw_twitter_cli.py）がwhoami==--expectとmaxRetries: 0を
 確認してから単発実行する。
 
 ### 経路ごとの得意不得意
 
-- **twikit / twifork**（ホスト側 engage.py / post.py / dm_send.py）
+- **twikit / twifork**（ローカル engage.py / post.py / dm_send.py）
   - 得意：DM含む全操作、dry-run、identity guard、実行後検証、429即停止
   - 不得意：twikit本体の保守停滞気味（内部IF変更で壊れる可能性）
 - **jackwener/twitter-cli**（Apache-2.0、2026-12時点 v0.9.0、保守活発）
@@ -43,7 +43,7 @@ dry-run・--expect・実行後検証を経路自体が持つ。twitter-cliは保
     xw経由では設定で0にすることが必須条件）、cookieは環境変数
     （TWITTER_COOKIE_STRING or TWITTER_AUTH_TOKEN+TWITTER_CT0）か
     ブラウザから自動抽出（browser-cookie3）。xw運用ではブラウザ抽出は
-    使わず、ホスト側に隔離した環境変数方式のみ許可
+    使わず、ローカルに隔離した環境変数方式のみ許可
   - 監査（2026-12-25、コード読み取りのみ・未実行）：外部送信先は
     x.com / api.x.com / upload.twitter.com / pbs.twimg.com と
     queryId取得の raw.githubusercontent.com（fa0311/twitter-openapi）
@@ -86,7 +86,7 @@ $XW follow --expect <screen_name> --user <handle> --via twitter-cli     # 経路
 
 1. dry-runがデフォルト。実行は `--yes` 明示時のみ
 2. `--expect <screen_name>` 必須。ログイン中アカウントが想定と違えば停止
-   （誤アカウント投稿の防止）。twitter-cli経路はホスト側ラッパーが
+   （誤アカウント投稿の防止）。twitter-cli経路はローカルラッパーが
    whoami照合してから実行する（2026-12-25実証済み）
 3. 投稿は文面・メディアのハッシュをdry-runで提示し、承認した内容と
    実行内容が一致することを保証する
@@ -97,14 +97,14 @@ $XW follow --expect <screen_name> --user <handle> --via twitter-cli     # 経路
    経路側の自動リトライは無効化する（twitter-cliはmaxRetries: 0必須）
 7. **失敗した書き込みを別経路で再試行しない**（二重投稿防止）。
    経路選択は実行前に人間／計画で決める
-8. 資格情報（cookie等）は実行ホスト側に隔離し、ログ・出力に残さない
+8. 資格情報（cookie等）は実行ローカルに隔離し、ログ・出力に残さない
 
 ## 実装の置き場所
 
-実処理は自分の管理するホスト上のスクリプト（twikit系 engage/post/dm、
+実処理はMuseのVM内のスクリプト（twikit系 engage/post/dm、
 および導入後のtwitter-cli）。このスキルは配線・役割分担・安全設計の
-正本で、ホスト固有情報は環境変数（X_WRITE_HOST、X_WRITE_SSH_OPTS）で
-渡す。公開パッケージには個人のホスト・アカウント情報を含めない。
+正本で、デフォルトはClaudeのVM内で完結するローカル実行（twitter-cli経路、
+cookieは ~/x-write-local/accounts/<label>.json に0600保管）。
 
 ## 実機確認済み（2026-12-25）
 

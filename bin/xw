@@ -93,6 +93,47 @@ def build_remote_command(op, route, args):
     raise ValueError(route)
 
 
+def run_local(op, args):
+    """Muse-local execution (default): twitter-cli in this VM.
+
+    Cookie from ~/x-write-local/accounts/<label>.json (0600), passed via
+    env only. Identity guard: whoami must match --expect before writing.
+    """
+    import re
+    path = os.path.expanduser(f"~/x-write-local/accounts/{args.account}.json")
+    if not os.path.exists(path):
+        print(json.dumps({"ok": False, "error": f"account file not found: {path}"}))
+        return 2
+    cred = json.load(open(path))
+    env = dict(os.environ)
+    env["TWITTER_AUTH_TOKEN"] = cred["auth_token"]
+    env["TWITTER_CT0"] = cred["ct0"]
+    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1"
+    tw = os.path.expanduser("~/x-write-local/venv/bin/twitter")
+    if not os.path.exists(tw):
+        tw = "twitter"
+    who = subprocess.run([tw, "whoami"], capture_output=True, text=True, env=env)
+    m = re.search(r"screenName:\s*(\S+)", who.stdout)
+    if not m or m.group(1).lower() != args.expect.lower().lstrip("@"):
+        print(json.dumps({"ok": False, "error": "identity mismatch, stopped before write",
+                          "expect": args.expect}, ensure_ascii=False))
+        return 2
+    cmd = {"post": [tw, "post", args.text or "", "--json"],
+           "like": [tw, "like", args.tweet or ""],
+           "unlike": [tw, "unlike", args.tweet or ""],
+           "follow": [tw, "follow", args.user or ""],
+           "unfollow": [tw, "unfollow", args.user or ""],
+           "repost": [tw, "repost", args.tweet or ""],
+           "bookmark": [tw, "bookmark", args.tweet or ""],
+           "delete": [tw, "delete", args.tweet or "", "--yes"]}.get(op)
+    if cmd is None:
+        print(json.dumps({"ok": False, "error": f"{op} needs the twikit route (host mode)"}))
+        return 2
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    sys.stdout.write(proc.stdout); sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
 def main():
     p = argparse.ArgumentParser(prog="xw", description=__doc__)
     p.add_argument("op", choices=sorted(ROLE_TABLE) + ["status", "plan"])
@@ -117,7 +158,7 @@ def main():
         }, ensure_ascii=False, indent=2))
         return 0
 
-    route = args.via or ROLE_TABLE[args.op]
+    route = args.via or ("twitter-cli" if not os.environ.get("X_WRITE_HOST") and args.op != "dm" else ROLE_TABLE[args.op])
     if args.op not in ROUTE_CAPS[route]:
         print(json.dumps({"ok": False, "error":
               f"route {route} cannot do {args.op} (role division; "
@@ -137,7 +178,7 @@ def main():
     remote = build_remote_command(args.op, route, args)
     plan = {"ok": True, "dry_run": not args.yes, "op": args.op,
             "route": route, "expect": args.expect,
-            "remote_command": remote,
+            "command": remote if os.environ.get("X_WRITE_HOST") else f"local twitter-cli {args.op} (identity guard: whoami == {args.expect})",
             "fallback": "none (failed writes are never retried on another route)"}
     if not args.yes:
         print(json.dumps(plan, ensure_ascii=False, indent=2))
@@ -145,9 +186,7 @@ def main():
 
     host = os.environ.get("X_WRITE_HOST")
     if not host:
-        print(json.dumps({"ok": False, "error": "set X_WRITE_HOST"},
-                         ensure_ascii=False))
-        return 2
+        return run_local(args.op, args)
     ssh_opts = shlex.split(os.environ.get("X_WRITE_SSH_OPTS", ""))
     # Single attempt only. No retry, no route switch on failure.
     proc = subprocess.run(["ssh"] + ssh_opts + [host, remote],
